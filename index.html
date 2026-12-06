@@ -110,23 +110,73 @@
 <footer>
   <p>本サイトは非公式の情報集約ページです。各抽選の内容・条件は主催者の公式発表が正本であり、本サイトの情報と異なる場合は公式が優先します。締切・条件は応募前に各店で最終確認をしてください。</p>
   <p>応募状況はお使いの端末内にのみ保存されます（サーバーには送信されません）。</p>
+  <div style="margin-top:14px;border:1px solid var(--line);border-radius:10px;padding:12px">
+    <p style="color:var(--text);font-size:13px;font-weight:700;margin-bottom:6px">📥 状態データの取り込み・バックアップ（メール連携用）</p>
+    <p>AIがメールから作成した状態データ（JSON）を貼り付けるか、ファイルを選んで取り込めます。確実に照合できたものだけが自動で反映され、曖昧なものは下の確認リストで個別に選べます。同じメールのデータは二重に取り込まれません。</p>
+    <textarea id="impText" rows="4" placeholder='{"version":1,"updates":[ ... ]}' style="width:100%;background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px;font-size:12px;margin:8px 0"></textarea>
+    <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+      <input type="file" id="impFile" accept=".json,application/json" style="font-size:12px">
+      <button id="impBtn" style="background:var(--accent);color:#1a1206;border:none;font-weight:700;border-radius:8px;padding:8px 16px;font-size:13px;cursor:pointer">取り込む</button>
+      <button id="expBtn" style="background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px 16px;font-size:13px;cursor:pointer">状態を書き出す（バックアップ）</button>
+    </div>
+    <div id="impResult" style="margin-top:8px"></div>
+    <div id="impAmb"></div>
+  </div>
 </footer>
 
 <script>
 const LS_KEY = 'pkb_status_v1';
+const TS_KEY = 'pkb_status_ts_v1';      // 抽選ID -> 状態の最終更新日時（ISO）
+const IMP_KEY = 'pkb_imported_v1';      // 取り込み済みメール "provider:message_id" の一覧
+const HIST_KEY = 'pkb_history_v1';      // 取り込み履歴
+// 状態定義：skipped（見送り）と lost（落選）は新規データから分離。
+// closed は旧データ専用の値として保持し、勝手に skipped と断定しない（表示は「見送り・落選」にまとめる）。
 const STATUSES = [
-  { id:'undecided', label:'未判断', next:'applied', nextLabel:'応募済みにする' },
-  { id:'applied',   label:'応募済み', next:'waiting', nextLabel:'発表待ちへ' },
-  { id:'waiting',   label:'当選発表待ち', next:'won', nextLabel:'当選した' },
-  { id:'won',       label:'当選・購入期限', next:null, nextLabel:null },
-  { id:'closed',    label:'見送り・落選', next:null, nextLabel:null },
+  { id:'undecided', label:'未判断' },
+  { id:'applied',   label:'応募済み' },
+  { id:'waiting',   label:'当選発表待ち' },
+  { id:'won',       label:'当選・購入期限' },
+  { id:'skipped',   label:'見送り' },
+  { id:'lost',      label:'落選' },
+  { id:'closed',    label:'見送り・落選（移行前の記録）' },
 ];
-let items = [], statusMap = {};
+const COLUMNS = [
+  { id:'undecided', label:'未判断', members:['undecided'] },
+  { id:'applied',   label:'応募済み', members:['applied'] },
+  { id:'waiting',   label:'当選発表待ち', members:['waiting'] },
+  { id:'won',       label:'当選・購入期限', members:['won'] },
+  { id:'closed',    label:'見送り・落選', members:['skipped','lost','closed'] },
+];
+const FLOW = { undecided:{next:'applied', nextLabel:'応募済みにする'}, applied:{next:'waiting', nextLabel:'発表待ちへ'}, waiting:{next:'won', nextLabel:'当選した'} };
+const RANK = { undecided:0, applied:1, waiting:2, won:3, lost:3, skipped:3, closed:3 };
+let items = [], statusMap = {}, tsMap = {}, importedList = [], historyList = [];
 try { statusMap = JSON.parse(localStorage.getItem(LS_KEY) || '{}'); } catch(e) { statusMap = {}; }
+try { tsMap = JSON.parse(localStorage.getItem(TS_KEY) || '{}'); } catch(e) { tsMap = {}; }
+try { importedList = JSON.parse(localStorage.getItem(IMP_KEY) || '[]'); } catch(e) { importedList = []; }
+try { historyList = JSON.parse(localStorage.getItem(HIST_KEY) || '[]'); } catch(e) { historyList = []; }
 
-function saveStatus(){ localStorage.setItem(LS_KEY, JSON.stringify(statusMap)); }
+// 全キーをまとめて書き込む。途中で失敗したら書き込み前の状態に戻す（既存データを失わないため）。
+function persistAll(){
+  const keys = [LS_KEY, TS_KEY, IMP_KEY, HIST_KEY];
+  const before = keys.map(k => localStorage.getItem(k));
+  try {
+    localStorage.setItem(LS_KEY, JSON.stringify(statusMap));
+    localStorage.setItem(TS_KEY, JSON.stringify(tsMap));
+    localStorage.setItem(IMP_KEY, JSON.stringify(importedList));
+    localStorage.setItem(HIST_KEY, JSON.stringify(historyList));
+    return true;
+  } catch(e) {
+    keys.forEach((k, i) => { try { if (before[i] === null) localStorage.removeItem(k); else localStorage.setItem(k, before[i]); } catch(_){} });
+    return false;
+  }
+}
 function statusOf(it){ return statusMap[it.id] || 'undecided'; }
-function setStatus(id, st){ if (st === 'undecided') delete statusMap[id]; else statusMap[id] = st; saveStatus(); render(); }
+function setStatus(id, st){
+  if (st === 'undecided') { delete statusMap[id]; delete tsMap[id]; }
+  else { statusMap[id] = st; tsMap[id] = new Date().toISOString(); }
+  if (!persistAll()) alert('保存に失敗しました。空き容量を確認してください。');
+  render();
+}
 
 function parseDl(it){
   if (!it.deadlineAt) return null;
@@ -199,10 +249,11 @@ function filtered(){
 
 function cardHtml(it){
   const info = dlInfo(it);
-  const st = STATUSES.find(s => s.id === statusOf(it));
+  const cur = statusOf(it);
+  const fl = FLOW[cur];
   let moves = '';
-  if (st && st.next) moves += '<button class="primary" data-move="' + it.id + ':' + st.next + '">' + st.nextLabel + '</button>';
-  if (statusOf(it) !== 'closed') moves += '<button data-move="' + it.id + ':closed">見送り</button>';
+  if (fl) moves += '<button class="primary" data-move="' + it.id + ':' + fl.next + '">' + fl.nextLabel + '</button>';
+  if (!['skipped','lost','closed'].includes(cur)) moves += '<button data-move="' + it.id + ':skipped">見送り</button>';
   return '<div class="card" data-open="' + it.id + '">' +
     '<div class="store">' + it.store + (it.prefecture ? '（' + it.prefecture + '）' : '') + '</div>' +
     '<div class="title">' + it.title + '</div>' +
@@ -219,9 +270,9 @@ function render(){
   document.getElementById('summary').innerHTML =
     '受付中 <b>' + list.length + '</b> 件' + (todayCnt ? ' ／ 本日締切 <b>' + todayCnt + '</b> 件' : '');
   const board = document.getElementById('board');
-  board.innerHTML = STATUSES.map(s => {
-    const col = list.filter(it => statusOf(it) === s.id);
-    return '<section class="col"><div class="colhead"><span>' + s.label + '</span><span class="cnt">' + col.length + '</span></div>' +
+  board.innerHTML = COLUMNS.map(c => {
+    const col = list.filter(it => c.members.includes(statusOf(it)));
+    return '<section class="col"><div class="colhead"><span>' + c.label + '</span><span class="cnt">' + col.length + '</span></div>' +
       (col.length ? col.map(cardHtml).join('') : '<div class="empty">なし</div>') + '</section>';
   }).join('');
   document.getElementById('list').innerHTML =
@@ -239,8 +290,8 @@ function openDetail(id){
   const it = items.find(x => x.id === id); if (!it) return;
   const info = dlInfo(it);
   const st = statusOf(it);
-  const btns = STATUSES.map(s => '<button data-st="' + s.id + '" class="' + (st === s.id ? 'on' : '') + '">' + s.label + '</button>').join('') +
-    '<button data-st="undecided" class="' + (st === 'undecided' ? 'on' : '') + '" style="display:none"></button>';
+  const btnStatuses = STATUSES.filter(s => s.id !== 'closed' || st === 'closed');
+  const btns = btnStatuses.map(s => '<button data-st="' + s.id + '" class="' + (st === s.id ? 'on' : '') + '"' + (s.id === 'closed' ? ' disabled title="移行前の記録です。見送りか落選かを選ぶと新しい記録になります"' : '') + '>' + s.label + '</button>').join('');
   document.getElementById('sheet').innerHTML =
     '<button class="closebtn" id="closeSheet">閉じる</button>' +
     '<div class="store" style="color:var(--sub);font-size:13px">' + it.store + (it.prefecture ? '（' + it.prefecture + '）' : '') + ' ／ ' + (it.category || '') + '</div>' +
@@ -273,6 +324,116 @@ tabL.addEventListener('click', () => { tabL.classList.add('on'); tabB.classList.
 ['q','fCategory','fPlatform','fShrink','fFree','fToday'].forEach(id => {
   document.getElementById(id).addEventListener('input', render);
   document.getElementById(id).addEventListener('change', render);
+});
+
+// ===== 状態データの取り込み（共通JSON v1） =====
+const IMP_STATUS_MAP = { applied:'applied', pending:'waiting', won:'won', lost:'lost' };
+let pendingAmb = []; // 曖昧な照合結果の保留リスト
+
+function classifyUpdate(u){
+  // 戻り値: {kind:'apply'|'dup'|'stale'|'blocked'|'unknown'|'amb', reason}
+  const key = u.provider + ':' + u.message_id;
+  if (importedList.includes(key)) return { kind:'dup', reason:'取り込み済みのメールです' };
+  const it = items.find(x => x.id === u.draw_id);
+  if (!it) return { kind:'unknown', reason:'現在の掲載データに無い抽選です' };
+  const target = IMP_STATUS_MAP[u.status];
+  const cur = statusOf(it);
+  const recv = new Date(u.received_at).getTime();
+  const last = tsMap[u.draw_id] ? new Date(tsMap[u.draw_id]).getTime() : null;
+  if (last !== null && recv <= last) return { kind:'stale', reason:'記録済みの状態より古いメールです' };
+  if (!(RANK[target] > RANK[cur])) return { kind:'blocked', reason:'現在の状態（' + (STATUSES.find(s=>s.id===cur)||{}).label + '）から後戻りする更新です' };
+  if (u.confidence !== 'high') return { kind:'amb', reason:'照合が曖昧なため確認待ちです' };
+  return { kind:'apply' };
+}
+
+function applyUpdates(list){
+  // list: [{u}] 全件分の変更をメモリ上で適用し、persistAllで一括保存（失敗時は自動で復元される）
+  const nowIso = new Date().toISOString();
+  list.forEach(({u}) => {
+    statusMap[u.draw_id] = IMP_STATUS_MAP[u.status];
+    tsMap[u.draw_id] = u.received_at; // 上書き防止の基準はメールの受信日時
+    importedList.push(u.provider + ':' + u.message_id);
+    historyList.push({ draw_id:u.draw_id, status:u.status, provider:u.provider, message_id:u.message_id, received_at:u.received_at, detected_at:u.detected_at || null, imported_at:nowIso });
+  });
+  if (!persistAll()) { alert('保存に失敗したため、取り込みを取り消しました。'); location.reload(); return false; }
+  render();
+  return true;
+}
+
+function validateImport(data){
+  if (!data || data.version !== 1 || !Array.isArray(data.updates)) return '形式が違います（version:1 と updates 配列が必要です）';
+  for (const u of data.updates) {
+    if (!u || typeof u.draw_id !== 'string' || !IMP_STATUS_MAP[u.status]) return 'updates の中に status が不正な項目があります';
+    if (typeof u.provider !== 'string' || typeof u.message_id !== 'string' || !u.provider || !u.message_id) return 'provider / message_id が無い項目があります';
+    if (!u.received_at || isNaN(new Date(u.received_at))) return 'received_at が不正な項目があります';
+    if (u.detected_at && isNaN(new Date(u.detected_at))) return 'detected_at が不正な項目があります';
+  }
+  return null;
+}
+
+function runImport(text){
+  const resEl = document.getElementById('impResult');
+  const ambEl = document.getElementById('impAmb');
+  let data;
+  try { data = JSON.parse(text); } catch(e) { resEl.textContent = 'JSONとして読み取れませんでした。内容を確認してください。'; return; }
+  const err = validateImport(data);
+  if (err) { resEl.textContent = '取り込み中止：' + err + '（既存データは変更されていません）'; return; }
+  const buckets = { apply:[], dup:[], stale:[], blocked:[], unknown:[], amb:[] };
+  data.updates.forEach(u => { const c = classifyUpdate(u); buckets[c.kind].push({ u, reason:c.reason }); });
+  let okMsg = '';
+  if (buckets.apply.length) {
+    if (applyUpdates(buckets.apply)) okMsg = buckets.apply.length + '件の状態を更新しました。';
+    else { resEl.textContent = '保存に失敗したため取り込みを取り消しました。'; return; }
+  }
+  pendingAmb = buckets.amb;
+  const notes = [];
+  if (buckets.dup.length) notes.push('重複（処理済み）' + buckets.dup.length + '件');
+  if (buckets.stale.length) notes.push('古いメール ' + buckets.stale.length + '件');
+  if (buckets.blocked.length) notes.push('後戻りのため保留 ' + buckets.blocked.length + '件');
+  if (buckets.unknown.length) notes.push('対象外 ' + buckets.unknown.length + '件');
+  resEl.textContent = (okMsg || '自動で更新できる項目はありませんでした。') + (notes.length ? '（' + notes.join('／') + '）' : '');
+  renderAmb();
+}
+
+function renderAmb(){
+  const ambEl = document.getElementById('impAmb');
+  if (!pendingAmb.length) { ambEl.innerHTML = ''; return; }
+  ambEl.innerHTML = '<p style="color:var(--text);font-weight:700;margin:10px 0 4px">確認リスト（曖昧な照合 ' + pendingAmb.length + '件）</p>' +
+    pendingAmb.map((p, i) => {
+      const it = items.find(x => x.id === p.u.draw_id);
+      const label = (STATUSES.find(s => s.id === IMP_STATUS_MAP[p.u.status]) || {}).label || p.u.status;
+      return '<div style="display:flex;gap:8px;align-items:center;border:1px solid var(--line);border-radius:8px;padding:8px;margin-bottom:6px">' +
+        '<div style="flex:1">' + (it ? it.store + '｜' + it.title : p.u.draw_id) + '<br><span style="color:var(--sub)">→ ' + label + ' にする（' + (p.u.source || p.u.provider) + '・受信 ' + p.u.received_at + '）</span></div>' +
+        '<button data-amb="' + i + '" style="background:var(--accent);color:#1a1206;border:none;font-weight:700;border-radius:8px;padding:7px 12px;font-size:12px;cursor:pointer">この内容で取り込む</button></div>';
+    }).join('');
+  ambEl.querySelectorAll('[data-amb]').forEach(b => b.addEventListener('click', () => {
+    const p = pendingAmb[Number(b.dataset.amb)];
+    const c = classifyUpdate(p.u); // 取り込む直前に重複・鮮度を再チェック
+    if (c.kind === 'amb' || c.kind === 'apply') {
+      if (applyUpdates([p])) { pendingAmb = pendingAmb.filter(x => x !== p); renderAmb(); document.getElementById('impResult').textContent = '確認リストから1件を取り込みました。'; }
+    } else {
+      alert('取り込めませんでした：' + c.reason);
+      pendingAmb = pendingAmb.filter(x => x !== p); renderAmb();
+    }
+  }));
+}
+
+document.getElementById('impBtn').addEventListener('click', () => {
+  const t = document.getElementById('impText').value.trim();
+  if (t) { runImport(t); return; }
+  const f = document.getElementById('impFile').files[0];
+  if (f) { f.text().then(txt => runImport(txt)); return; }
+  document.getElementById('impResult').textContent = 'JSONを貼り付けるか、ファイルを選んでください。';
+});
+document.getElementById('expBtn').addEventListener('click', () => {
+  const payload = { version:1, exported_at:new Date().toISOString(), statuses:statusMap, timestamps:tsMap, imported:importedList, history:historyList };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type:'application/json' });
+  const a = document.createElement('a');
+  const d = new Date();
+  a.href = URL.createObjectURL(blob);
+  a.download = 'pokeka-status-backup-' + d.getFullYear() + String(d.getMonth()+1).padStart(2,'0') + String(d.getDate()).padStart(2,'0') + '.json';
+  a.click();
+  URL.revokeObjectURL(a.href);
 });
 
 fetch('data.json').then(r => r.json()).then(data => {
