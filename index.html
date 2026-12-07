@@ -371,11 +371,95 @@ function validateImport(data){
   return null;
 }
 
+// ===== バックアップ復元（移行・ロールバック用） =====
+// 仕様：仕様書_バックアップ復元機能.md。復元はマージのみで、ローカルのデータを削除しない。
+const RESTORE_STATUSES = ['applied', 'waiting', 'won', 'skipped', 'lost', 'closed'];
+function parseTs(v){ if (typeof v !== 'string' || !v) return null; const t = new Date(v).getTime(); return isNaN(t) ? null : t; }
+function isPlainObj(x){ return !!x && typeof x === 'object' && !Array.isArray(x); }
+function histKey(h){
+  if (!isPlainObj(h)) return null;
+  if (h.provider && h.message_id) {
+    const t = parseTs(h.received_at);
+    return 'k:' + h.provider + '|' + h.message_id + '|' + h.draw_id + '|' + (t !== null ? 't' + t : 's' + String(h.received_at));
+  }
+  return 'f:' + JSON.stringify(h); // キー項目が欠ける履歴は内容全体の一致で重複判定する
+}
+
+function runRestore(data){
+  const resEl = document.getElementById('impResult');
+  document.getElementById('impAmb').innerHTML = '';
+  // ファイル検証：形式が違う場合は全体を拒否し、既存データは変更しない
+  if (!data || data.version !== 1 || !isPlainObj(data.statuses) || !isPlainObj(data.timestamps) || !Array.isArray(data.imported) || !Array.isArray(data.history)) {
+    resEl.textContent = '取り込み中止：バックアップファイルの形式が違います（既存データは変更されていません）';
+    return;
+  }
+  let adopted = 0, kept = 0, invalid = 0;
+  // 応募状況のマージ：バックアップ側の日時が明確に新しい場合だけ採用する
+  for (const drawId of Object.keys(data.statuses)) {
+    const st = data.statuses[drawId];
+    if (!RESTORE_STATUSES.includes(st)) { invalid++; continue; }
+    const bTs = parseTs(data.timestamps[drawId]);
+    if (!Object.prototype.hasOwnProperty.call(statusMap, drawId)) {
+      statusMap[drawId] = st;
+      if (bTs !== null) tsMap[drawId] = data.timestamps[drawId];
+      adopted++;
+      continue;
+    }
+    const lTs = parseTs(tsMap[drawId]);
+    if (bTs !== null && lTs !== null && bTs > lTs) {
+      statusMap[drawId] = st;
+      tsMap[drawId] = data.timestamps[drawId];
+      adopted++;
+    } else {
+      kept++; // 同時刻・古い・どちらか日時不明の場合はローカルを保持する
+    }
+  }
+  // 取り込み済み一覧は和集合
+  for (const k of data.imported) {
+    if (typeof k === 'string' && k && !importedList.includes(k)) importedList.push(k);
+  }
+  // 履歴のマージ：キーで重複判定し、同じキーの別表記はローカルを保持して件数を数える
+  let histAdded = 0, histDup = 0, histDiff = 0;
+  const localByKey = new Map();
+  historyList.forEach(h => { const k = histKey(h); if (k !== null && !localByKey.has(k)) localByKey.set(k, h); });
+  for (const h of data.history) {
+    const k = histKey(h);
+    if (k === null) { invalid++; continue; }
+    if (localByKey.has(k)) {
+      histDup++;
+      const lh = localByKey.get(k);
+      if (lh.detected_at !== h.detected_at || lh.imported_at !== h.imported_at) histDiff++;
+      continue;
+    }
+    historyList.push(h);
+    localByKey.set(k, h);
+    histAdded++;
+  }
+  // received_at の昇順に整列（解釈不能なものは末尾で元の順序を保つ）
+  historyList = historyList.map((h, i) => [h, i]).sort((a, b) => {
+    const ta = parseTs(a[0].received_at), tb = parseTs(b[0].received_at);
+    if (ta === null && tb === null) return a[1] - b[1];
+    if (ta === null) return 1;
+    if (tb === null) return -1;
+    return (ta - tb) || (a[1] - b[1]);
+  }).map(x => x[0]);
+  if (!persistAll()) { alert('保存に失敗したため、復元を取り消しました。'); location.reload(); return; }
+  const notes = [];
+  if (kept) notes.push(kept + '件は手元のデータの方が新しい（または日時が判定できない）ため、そのまま保持しました');
+  if (invalid) notes.push(invalid + '件の記録は形式が不正なため取り込みませんでした');
+  if (histAdded || histDup) notes.push('履歴は ' + histAdded + '件を追加しました（重複 ' + histDup + '件を除く）');
+  if (histDiff) notes.push('うち ' + histDiff + '件は同じ記録の別表記のため、手元の記録を保持しました');
+  resEl.textContent = (adopted ? 'バックアップから ' + adopted + ' 件の状態を取り込みました。' : '取り込める新しい記録はありませんでした（手元のデータが最新です）。') + (notes.length ? '（' + notes.join('／') + '）' : '');
+  render();
+}
+
 function runImport(text){
   const resEl = document.getElementById('impResult');
   const ambEl = document.getElementById('impAmb');
   let data;
   try { data = JSON.parse(text); } catch(e) { resEl.textContent = 'JSONとして読み取れませんでした。内容を確認してください。'; return; }
+  // バックアップ形式（statuses を持ち updates を持たない）は復元処理へ
+  if (data && typeof data === 'object' && !Array.isArray(data.updates) && Object.prototype.hasOwnProperty.call(data, 'statuses')) { runRestore(data); return; }
   const err = validateImport(data);
   if (err) { resEl.textContent = '取り込み中止：' + err + '（既存データは変更されていません）'; return; }
   const buckets = { apply:[], dup:[], stale:[], blocked:[], unknown:[], amb:[] };
